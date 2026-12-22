@@ -66,6 +66,18 @@ impl Purity {
         [self.sfw, self.sketchy, self.nsfw].iter().map(|on| if *on { '1' } else { '0' }).collect()
     }
 
+    /// Reads the old `"110"`-style purity string; anything else than three `0`/`1` flags was
+    /// treated as the default.
+    fn from_legacy(flags: &str) -> Self {
+        let flags = flags.trim().as_bytes();
+        match flags {
+            [sfw, sketchy, nsfw] if flags.iter().all(|f| matches!(f, b'0' | b'1')) => {
+                Self { sfw: *sfw == b'1', sketchy: *sketchy == b'1', nsfw: *nsfw == b'1' }
+            }
+            _ => Self::default(),
+        }
+    }
+
     /// At least one rating must be selected; fall back to SFW.
     fn normalized(self) -> Self {
         if self.sfw || self.sketchy || self.nsfw {
@@ -95,15 +107,78 @@ pub enum SourceKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
 pub struct Source {
-    #[serde(default)]
     pub path: String,
-    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_level")]
     pub level: i32,
     #[serde(flatten)]
     pub kind: SourceKind,
+}
+
+/// Sources with a `kind` are read as [`TaggedSource`]; sources without one were written before
+/// sources were tagged and are read as [`LegacySource`]. Saving always writes the tagged form.
+impl TryFrom<serde_json::Value> for Source {
+    type Error = serde_json::Error;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        if value.get("kind").is_some() {
+            serde_json::from_value::<TaggedSource>(value).map(Into::into)
+        } else {
+            serde_json::from_value::<LegacySource>(value).map(Into::into)
+        }
+    }
+}
+
+/// The stored form of [`Source`].
+#[derive(Deserialize)]
+struct TaggedSource {
+    #[serde(default)]
+    path: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_level")]
+    level: i32,
+    #[serde(flatten)]
+    kind: SourceKind,
+}
+
+impl From<TaggedSource> for Source {
+    fn from(s: TaggedSource) -> Self {
+        Self { path: s.path, enabled: s.enabled, level: s.level, kind: s.kind }
+    }
+}
+
+/// A source as stored before sources were tagged by `kind`: every source had every option, and
+/// a wallhaven.cc http(s) URL made it a Wallhaven source.
+#[derive(Deserialize)]
+struct LegacySource {
+    #[serde(default)]
+    path: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    include_subfolders: bool,
+    #[serde(default = "default_level")]
+    level: i32,
+    #[serde(default = "default_wallhaven_page_limit")]
+    wallhaven_page_limit: i32,
+    /// Three `0`/`1` flags for SFW, sketchy and NSFW, e.g. `"110"`.
+    #[serde(default)]
+    wallhaven_purity: String,
+}
+
+impl From<LegacySource> for Source {
+    fn from(s: LegacySource) -> Self {
+        let lower = s.path.trim().to_lowercase();
+        let is_wallhaven = (lower.starts_with("http://") || lower.starts_with("https://")) && lower.contains("wallhaven.cc");
+        let kind = if is_wallhaven {
+            SourceKind::Wallhaven { page_limit: s.wallhaven_page_limit, purity: Purity::from_legacy(&s.wallhaven_purity) }
+        } else {
+            SourceKind::Folder { include_subfolders: s.include_subfolders }
+        };
+        Self { path: s.path, enabled: s.enabled, level: s.level, kind }
+    }
 }
 
 #[cfg(test)]
@@ -183,6 +258,10 @@ pub struct Settings {
     /// Sent to Wallhaven when non-empty (required for NSFW results).
     #[serde(default)]
     pub wallhaven_api_key: String,
+    /// Only in files written while the API key had its own on/off switch: `Some(false)` means a
+    /// stored key was switched off. [`normalize`] applies it once, on load; it is never written.
+    #[serde(default, skip_serializing)]
+    pub(super) use_wallhaven_api_key: Option<bool>,
 }
 
 impl Default for Settings {
@@ -355,6 +434,10 @@ fn normalize(settings: &mut Settings) {
     settings.interval_minutes = settings.interval_minutes.clamp(1, 1440);
     settings.maximum_source_level = settings.maximum_source_level.clamp(1, 10);
     settings.wallhaven_api_key = settings.wallhaven_api_key.trim().to_string();
+    if settings.use_wallhaven_api_key.take() == Some(false) {
+        // The key is now sent whenever it is set, so a switched-off key must go.
+        settings.wallhaven_api_key.clear();
+    }
 
     for source in &mut settings.source_folders {
         source.path = source.path.trim().to_string();
@@ -486,6 +569,149 @@ mod tests {
         assert!(apply_patch(&base, serde_json::json!({ "no_such_setting": 1 })).unwrap_err().contains("Unknown setting"));
         assert!(apply_patch(&base, serde_json::json!({ "interval_minutes": "soon" })).is_err());
         assert!(apply_patch(&base, serde_json::json!([1, 2])).is_err());
+    }
+
+    /// A `settings.json` as written before sources were tagged by `kind` (trimmed from a real
+    /// one), runtime state and the API key switch included.
+    const OLD_SETTINGS: &str = r#"{
+      "source_folders": [
+        { "path": "https://wallhaven.cc/search?q=id%3A276", "enabled": true, "include_subfolders": false, "level": 5, "wallhaven_page_limit": 10, "wallhaven_purity": "111" },
+        { "path": "D:\\Pictures\\Wallpapers", "enabled": false, "include_subfolders": false, "level": 3, "wallhaven_page_limit": 1, "wallhaven_purity": "" }
+      ],
+      "use_random_source_order": true,
+      "interval_minutes": 45,
+      "rotation_mode": "Sequence",
+      "include_subfolders": false,
+      "maximum_source_level": 7,
+      "use_separate_monitor_queues": false,
+      "keep_image_in_single_monitor_queue": true,
+      "too_small_picture_handling": "Avoid",
+      "too_large_picture_handling": "UseOnlyAsLastResort",
+      "scaling_mode": "FitInsideScreen",
+      "background_color_argb": -16777216,
+      "show_picture_name_overlay": true,
+      "picture_name_overlay_text_mode": "FolderAndFileName",
+      "picture_name_overlay_font_size": 14,
+      "picture_name_overlay_text_color_argb": -16777216,
+      "picture_name_overlay_offset_x": 3,
+      "picture_name_overlay_offset_y": -2,
+      "picture_name_overlay_use_backdrop": false,
+      "disable_windows_slideshow_when_running": false,
+      "change_service_running": false,
+      "change_on_start": true,
+      "change_one_monitor_per_interval": true,
+      "next_monitor_change_index": 1,
+      "enable_wallpaper_fade_transition": false,
+      "wallpaper_fade_duration_ms": 0,
+      "wallpaper_fade_steps": 1,
+      "show_wallpaper_change_notifications": false,
+      "use_wallhaven_api_key": false,
+      "wallhaven_api_key": "SWITCHED-OFF",
+      "sequence_offset": 0,
+      "queue_states": [{ "queue_key": "monitor:1", "last_image_path": "C:\\a.jpg", "next_image_path": "", "next_index": 0, "rotation_mode": "Random" }],
+      "image_cache_entries": [{ "path": "C:\\a.jpg", "length": 1, "last_write_utc": "2026-08-28T07:17:06+00:00", "width": 1, "height": 1 }],
+      "image_show_stats": [{ "path": "C:\\a.jpg", "shown_count": 1 }]
+    }"#;
+
+    #[test]
+    fn settings_written_before_sources_had_a_kind_still_load() {
+        let dir = crate::test_support::TempDir::new("settings_legacy");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, OLD_SETTINGS).unwrap();
+        let store = JsonStore::<Settings>::at(path.clone(), JsonFormat::Pretty, normalize);
+        let s = store.get().unwrap();
+
+        assert!(path.exists() && !dir.join("settings.json.bak").exists(), "the old file is kept in place");
+        assert_eq!(
+            s.source_folders,
+            vec![
+                Source {
+                    path: "https://wallhaven.cc/search?q=id%3A276".into(),
+                    enabled: true,
+                    level: 5,
+                    kind: SourceKind::Wallhaven { page_limit: 10, purity: Purity { sfw: true, sketchy: true, nsfw: true } },
+                },
+                Source {
+                    path: r"D:\Pictures\Wallpapers".into(),
+                    enabled: false,
+                    level: 3,
+                    kind: SourceKind::Folder { include_subfolders: false },
+                },
+            ]
+        );
+        let expected = Settings {
+            source_folders: s.source_folders.clone(),
+            use_random_source_order: true,
+            interval_minutes: 45,
+            rotation_mode: RotationMode::Sequence,
+            maximum_source_level: 7,
+            use_separate_monitor_queues: false,
+            keep_image_in_single_monitor_queue: true,
+            too_small_picture_handling: PictureSizeHandling::Avoid,
+            too_large_picture_handling: PictureSizeHandling::UseOnlyAsLastResort,
+            scaling_mode: ScalingMode::FitInsideScreen,
+            background_color_argb: 0xFF00_0000u32 as i32,
+            show_picture_name_overlay: true,
+            picture_name_overlay_text_mode: PictureNameOverlayTextMode::FolderAndFileName,
+            picture_name_overlay_font_size: 14,
+            picture_name_overlay_text_color_argb: 0xFF00_0000u32 as i32,
+            picture_name_overlay_offset_x: 3,
+            picture_name_overlay_offset_y: -2,
+            picture_name_overlay_use_backdrop: false,
+            disable_windows_slideshow_when_running: false,
+            change_on_start: true,
+            change_one_monitor_per_interval: true,
+            enable_wallpaper_fade_transition: false,
+            wallpaper_fade_duration_ms: 0,
+            wallpaper_fade_steps: 1,
+            show_wallpaper_change_notifications: false,
+            wallhaven_api_key: String::new(),
+            use_wallhaven_api_key: None,
+        };
+        assert_eq!(s, expected, "every setting is kept; the switched-off API key is dropped");
+
+        // The next save writes the current format, which reads back unchanged.
+        store.update(|_| Ok(())).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["source_folders"][0]["kind"], "wallhaven");
+        assert_eq!(saved["source_folders"][1]["kind"], "folder");
+        assert!(saved.get("use_wallhaven_api_key").is_none() && saved.get("queue_states").is_none());
+        assert_eq!(serde_json::from_value::<Settings>(saved).unwrap(), expected);
+    }
+
+    #[test]
+    fn legacy_sources_are_typed_by_their_path() {
+        let source = |json: serde_json::Value| serde_json::from_value::<Source>(json).unwrap().kind;
+        let wallhaven = |purity| SourceKind::Wallhaven { page_limit: 1, purity };
+
+        assert_eq!(source(serde_json::json!({ "path": "  HTTP://Wallhaven.cc/search?q=x" })), wallhaven(Purity::default()));
+        assert_eq!(
+            source(serde_json::json!({ "path": "https://wallhaven.cc/search", "wallhaven_purity": "001" })),
+            wallhaven(Purity { sfw: false, sketchy: false, nsfw: true })
+        );
+        for unreadable in ["", "11", "1x0", "1100"] {
+            assert_eq!(
+                source(serde_json::json!({ "path": "https://wallhaven.cc/search", "wallhaven_purity": unreadable })),
+                wallhaven(Purity::default()),
+                "purity {unreadable:?}"
+            );
+        }
+        // Only http(s) URLs to wallhaven.cc were Wallhaven sources.
+        for folder in ["C:/wallhaven.cc", "https://example.com/pics", "wallhaven.cc/search?q=x"] {
+            assert_eq!(source(serde_json::json!({ "path": folder })), SourceKind::Folder { include_subfolders: true }, "{folder}");
+        }
+    }
+
+    #[test]
+    fn an_api_key_that_was_switched_on_or_never_switched_is_kept() {
+        let load = |json: &str| {
+            let mut s: Settings = serde_json::from_str(json).unwrap();
+            normalize(&mut s);
+            s.wallhaven_api_key
+        };
+        assert_eq!(load(r#"{"use_wallhaven_api_key": true, "wallhaven_api_key": "KEY"}"#), "KEY");
+        assert_eq!(load(r#"{"wallhaven_api_key": "KEY"}"#), "KEY");
+        assert!(apply_patch(&Settings::default(), serde_json::json!({ "use_wallhaven_api_key": true })).is_err());
     }
 
     #[test]

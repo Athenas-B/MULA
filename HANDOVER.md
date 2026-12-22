@@ -36,8 +36,12 @@ the tray's *Exit* quits and stops the elevated helper and the VSD server.
   path → count map (`show_counts`). The
   service on/off flag has its own `service.json` (`service_running` / `set_service_running`). Sources are typed: `Source { path, enabled, level,
   kind }` with `SourceKind::Folder { include_subfolders }` / `SourceKind::Wallhaven { page_limit,
-  purity: Purity { sfw, sketchy, nsfw } }` (serialized with a `"kind"` tag). Unreadable files
-  are moved aside to `*.bak` and defaults are used. All JSON files are written atomically.
+  purity: Purity { sfw, sketchy, nsfw } }` (serialized with a `"kind"` tag). Sources written before
+  the tag (no `kind`, `wallhaven_page_limit` / `wallhaven_purity` strings) still load through
+  `LegacySource` (a wallhaven.cc http(s) URL becomes Wallhaven, anything else a folder) and are
+  rewritten tagged on the next save; an old `use_wallhaven_api_key: false` clears the key once.
+  Old runtime fields in `settings.json` (queues, cache, show stats, service flag) are ignored.
+  Unreadable files are moved aside to `*.bak` and defaults are used. All JSON files are written atomically.
   The three files are `util::JsonStore`s: read once, then served from memory; every change is
   written first and only adopted in memory when the write succeeded (hand edits to these files
   while MULA runs are not picked up). `vsd.json` is still read on demand, so a hand-edited
@@ -283,7 +287,7 @@ cache-only test creates and removes an empty folder).
 - **COM initialization:** Wallpaper COM calls run on blocking threads; `monitors/windows.rs` (`desktop_wallpaper`) initializes COM on the calling thread before each use.
 - **Wallhaven API key:** Required for NSFW purity. Stored in `wallhaven_api_key`; it is used whenever it is non-empty.
 - **Wallhaven page limit:** `0` now means unlimited pages (use with caution; the API still paginates and respects rate limits).
-- **Source kinds:** A source's kind is chosen when it is added ("Add folder" vs "Add Wallhaven URL"); nothing is inferred from the path.
+- **Source kinds:** A source's kind is chosen when it is added ("Add folder" vs "Add Wallhaven URL"); nothing is inferred from the path (except once, when reading sources saved before they had a kind).
 - **Tray menu state:** `MaxLevelMenuState` and `AutostartMenuState` are managed in `lib.rs` setup so tray items stay in sync with the UI.
 
 ## Decisions (considered and not pursued)
@@ -316,4 +320,3 @@ Recorded so they aren't re-investigated without new facts.
 6. **Manual verification still needed** (cannot be covered by unit tests): the real UAC flow of
    the smartctl helper and of Format (on a spare drive), smartctl's JSON on real ATA/NVMe drives,
    and the browser extension loaded in Chrome/Firefox (its tests run the scripts in `node:vm`).
-   Settings files from before the typed source format are moved aside to `*.bak`.
