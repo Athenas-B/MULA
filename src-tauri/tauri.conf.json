@@ -20,7 +20,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "deb", "appimage"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -40,6 +40,16 @@
     "windows": {
       "nsis": {
         "installerHooks": "windows/hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE0N0U0ODAxRjNENDk5NjIKUldSaW1kVHpBVWgrRkFRN1QxVmtSTkEvNWNIRXlzNEthaEMrczdHc1BvK2JLU3MxZVlwTld5b00K",
+      "endpoints": ["https://github.com/Athenas-B/MULA/releases/latest/download/latest.json"],
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

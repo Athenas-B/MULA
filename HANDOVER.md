@@ -118,6 +118,25 @@ the tray's *Exit* quits and stops the elevated helper and the VSD server.
   venv, so a rebuilt venv drops it; a server that exits with an import error clears it). The server rejects non-extension `Origin`s and
   non-loopback `Host`s, only opens files it produced, only fetches http(s) (redirects included),
   and downloads segments in parallel (`VSD_SEGMENT_WORKERS`, default 6) with connection reuse.
+- **Updates (`updater.rs`, `.github/workflows/release.yml`).** tauri-plugin-updater reads
+  `latest.json` from the latest GitHub Release (`plugins.updater` in tauri.conf.json; signature
+  must also carry the version, `requireSignedVersion`, which only `@tauri-apps/cli` 2.12.6+ writes). Release builds check 60 s after start, then
+  every 12 h; debug builds only check on request and never install. One `Status` drives both the
+  tray item (`TRAY_ITEM_ID`, its text is the next step) and the System tab (`update-status`
+  event, `update_status`); both run `next_step` (install if found, else check), so installing is
+  always the user's click. On Windows the plugin runs `on_before_exit` (cleanup + `shutdown`) and
+  exits; the passive NSIS installer restarts MULA. On Linux `app.restart()` (from a worker thread,
+  so `RunEvent::Exit` runs `shutdown`) restarts the AppImage or, via pkexec, the .deb. Bundles: `bundle.targets`
+  is NSIS, .deb and AppImage; each OS builds the ones it supports (no MSI).
+  `createUpdaterArtifacts` is set only by the release workflow (`--config
+  src-tauri/tauri.release.conf.json`), since it needs the private key. The workflow runs the test
+  suites first; a tag `vX.Y.Z` must equal the Cargo.toml version. Builds run one at a time (each
+  merges its platform into `latest.json`), and the release stays a draft unless `latest.json` has
+  an entry per installer type (`windows-x86_64-nsis`, `linux-x86_64-deb`, `linux-x86_64-appimage`):
+  the plugin looks for `{os}-{arch}-{installer}` and falls back to `{os}-{arch}`, which is another
+  type. Release builds check on the wall clock (10-min polls), so time asleep counts. A failed
+  check keeps an update found earlier. If the Windows installer can't start after the
+  `on_before_exit` shutdown, MULA restarts.
 - **Browser extension (`modules/vsd/extension/src`).** Shared `config.js` (server URL helpers).
   The background owns the job lifecycle: jobs live on the stream records in storage (`stream.job`),
   one poll loop updates them and resumes when the service worker starts; every storage
@@ -218,7 +237,7 @@ The original standalone Windows **Wall Changer** app has been ported into MULA a
   you can delete to start over, `logs`, `vsd.env`, `extension`)
 - SMART snapshots: `%APPDATA%\mula\snapshots\<drive>\`
 - Uninstalling with the setup.exe's "Delete the application data" ticked also removes
-  `%APPDATA%\mula` (`src-tauri/windows/hooks.nsh`); the MSI has no such option and leaves it
+  `%APPDATA%\mula` (`src-tauri/windows/hooks.nsh`), but not when the installer runs as an update
 - Startup registry: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `MULA`
 
 ## Build & Test Commands
@@ -238,14 +257,13 @@ npm test
 cd modules/vsd
 $env:PYTHONDONTWRITEBYTECODE=1; python -m unittest discover -s tests -v
 
-# Full debug bundle (MSI + NSIS installer)
+# Full debug bundle (NSIS installer on Windows)
 cd ..
 npm run tauri build -- --debug
 ```
 
-Debug bundle outputs:
-- `src-tauri/target/debug/bundle/msi/MULA_2.0.0_x64_en-US.msi`
-- `src-tauri/target/debug/bundle/nsis/MULA_2.0.0_x64-setup.exe`
+Debug bundle output: `src-tauri/target/debug/bundle/nsis/MULA_2.0.0_x64-setup.exe`.
+Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed (README, "Releasing").
 
 ## Tests
 

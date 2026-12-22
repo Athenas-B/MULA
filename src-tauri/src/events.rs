@@ -10,6 +10,7 @@ pub const WC_WALLPAPER_CHANGED: &str = "wc-wallpaper-changed";
 pub const VSD_LOG: &str = "vsd-log";
 pub const VSD_STATE_CHANGED: &str = "vsd-state-changed";
 pub const AUTOSTART_CHANGED: &str = "autostart-changed";
+pub const UPDATE_STATUS: &str = "update-status";
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 

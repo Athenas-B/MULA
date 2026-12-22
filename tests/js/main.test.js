@@ -30,6 +30,7 @@ function loadMain({ storedTheme, throwStorage = false, prefersDark = false, invo
   const confirmCalls = [];
   const mediaListeners = [];
   const windowListeners = {};
+  const eventListeners = {};
 
   const globals = {
     console,
@@ -49,7 +50,12 @@ function loadMain({ storedTheme, throwStorage = false, prefersDark = false, invo
       },
       opener: { revealItemInDir: async () => {} },
       dialog: { open: async (opts) => state.dialog(opts) },
-      event: { listen: async () => () => {} },
+      event: {
+        listen: async (name, fn) => {
+          (eventListeners[name] ||= []).push(fn);
+          return () => {};
+        },
+      },
     },
     matchMedia: (media) => ({
       media,
@@ -80,6 +86,8 @@ function loadMain({ storedTheme, throwStorage = false, prefersDark = false, invo
     confirmCalls,
     mediaListeners,
     windowListeners,
+    // Delivers a backend event to the listeners registered with listen().
+    emit: (name, payload) => (eventListeners[name] || []).forEach((fn) => fn({ payload })),
     invokeCalls,
     calls: (cmd) => invokeCalls.filter((c) => c.cmd === cmd),
   };
@@ -1232,5 +1240,64 @@ describe("Drive Test", () => {
     assert.match(el["smart-test-status"].textContent, /long: error - Device busy/);
     assert.equal(el["smart-test-status"].className, "smart-test-status error");
     assert.equal(el["smart-run-test"].disabled, false);
+  });
+});
+
+describe("Updates row", () => {
+  function loadWithRow(invoke) {
+    const m = loadMain({ invoke });
+    const text = m.document.add("app-update-text");
+    const btn = m.document.add("app-update-btn");
+    return { m, text, btn };
+  }
+
+  it("offers to install a found version and shows its notes on hover", () => {
+    const { m, text, btn } = loadWithRow();
+    m.fn.showUpdateStatus({ state: "available", version: "2.1.0", notes: "Faster fades" });
+    assert.equal(text.textContent, "Version 2.1.0 is available");
+    assert.equal(text.title, "Faster fades");
+    assert.equal(btn.textContent, "Install and restart");
+    assert.equal(btn.disabled, false);
+  });
+
+  it("disables the button while checking or installing", () => {
+    const { m, btn } = loadWithRow();
+    m.fn.showUpdateStatus({ state: "checking" });
+    assert.equal(btn.disabled, true);
+    m.fn.showUpdateStatus({ state: "installing", version: "2.1.0" });
+    assert.equal(btn.disabled, true);
+    m.fn.showUpdateStatus({ state: "up_to_date" });
+    assert.equal(btn.disabled, false);
+    assert.equal(btn.textContent, "Check now");
+  });
+
+  it("shows the current status, unless an event already brought a newer one", async () => {
+    let reply;
+    const { m, text } = loadWithRow((cmd) => (cmd === "update_status" ? new Promise((r) => (reply = r)) : undefined));
+    const loading = m.fn.initUpdateStatus();
+    m.emit("update-status", { state: "available", version: "2.1.0", notes: null });
+    reply({ state: "checking" });
+    await loading;
+    assert.equal(text.textContent, "Version 2.1.0 is available");
+
+    const fresh = loadWithRow((cmd) => (cmd === "update_status" ? { state: "up_to_date" } : undefined));
+    await fresh.m.fn.initUpdateStatus();
+    assert.equal(fresh.text.textContent, "MULA is up to date");
+  });
+
+  it("the button asks the backend for the next step", async () => {
+    const { m } = loadWithRow();
+    await m.fn.onUpdateClick();
+    assert.equal(m.calls("update_next_step").length, 1);
+  });
+
+  it("shows a failed install with the error on hover", async () => {
+    const { m, text, btn } = loadWithRow((cmd) => {
+      if (cmd === "update_next_step") throw { kind: "other", message: "signature mismatch" };
+    });
+    await m.fn.onUpdateClick();
+    assert.equal(text.textContent, "Update failed");
+    assert.equal(text.title, "signature mismatch");
+    assert.equal(btn.textContent, "Check now");
   });
 });

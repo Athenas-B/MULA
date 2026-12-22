@@ -128,6 +128,13 @@ body {
   font-weight: 500;
 }
 
+.update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .info-table .value.mono {
   font-family: "Cascadia Code", "Fira Code", monospace;
   font-size: 0.85rem;

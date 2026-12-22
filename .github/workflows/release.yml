@@ -1,0 +1,149 @@
+# Builds signed installers for Windows and Linux and publishes them as a GitHub Release when a
+# version tag (v2.1.0) is pushed. The release's latest.json is what installed copies of MULA
+# check for updates (plugins.updater.endpoints in src-tauri/tauri.conf.json).
+#
+# Needs the repository secrets TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+# (the key that matches plugins.updater.pubkey). See "Releasing" in README.md.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  # The same suites as HANDOVER.md's "Build & Test Commands". Some Rust tests run PowerShell, so
+  # this runs on Windows; the Linux build below is what checks that MULA compiles there.
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - run: npm ci
+
+      - run: npm test
+
+      - run: cargo test --lib
+        working-directory: src-tauri
+
+      - run: |
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests
+        working-directory: modules/vsd
+
+  create-release:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.release.outputs.result }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # The app's version comes from src-tauri/Cargo.toml (tauri.conf.json sets none).
+      - name: Check the tag matches the app version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+
+      # A draft until every installer and latest.json is uploaded: installed copies only see
+      # published releases.
+      - id: release
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const tag = process.env.GITHUB_REF_NAME;
+            const { data } = await github.rest.repos.createRelease({
+              ...context.repo,
+              tag_name: tag,
+              name: `MULA ${tag}`,
+              draft: true,
+              generate_release_notes: true,
+            });
+            return data.id;
+
+  build:
+    needs: create-release
+    strategy:
+      # One at a time: each build merges its platform into the release's latest.json, and two
+      # at once could overwrite each other's entry.
+      max-parallel: 1
+      matrix:
+        platform: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # No caches: a tag run can't restore caches saved by another tag, so they'd only cost time.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - run: npm ci
+
+      # tauri.release.conf.json turns on createUpdaterArtifacts (the .sig files), which needs the
+      # private key, so it isn't in tauri.conf.json, where it would break local builds.
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          args: --config src-tauri/tauri.release.conf.json
+
+  publish-release:
+    needs: [create-release, build]
+    runs-on: ubuntu-latest
+    steps:
+      # Each installer type finds its update under its own entry and otherwise falls back to the
+      # platform's plain entry, which may be another type (a .deb install would get the AppImage).
+      - uses: actions/github-script@v8
+        env:
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        with:
+          script: |
+            const release_id = Number(process.env.RELEASE_ID);
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, { ...context.repo, release_id });
+            const asset = assets.find((a) => a.name === "latest.json");
+            if (!asset) {
+              core.setFailed("The release has no latest.json");
+              return;
+            }
+            const { data } = await github.rest.repos.getReleaseAsset({
+              ...context.repo,
+              asset_id: asset.id,
+              headers: { accept: "application/octet-stream" },
+            });
+            const { platforms } = JSON.parse(Buffer.from(data).toString("utf8"));
+            const needed = ["windows-x86_64-nsis", "linux-x86_64-deb", "linux-x86_64-appimage"];
+            const missing = needed.filter((p) => !platforms?.[p]);
+            if (missing.length) {
+              core.setFailed(`latest.json has no ${missing.join(", ")}`);
+              return;
+            }
+            await github.rest.repos.updateRelease({ ...context.repo, release_id, draft: false, make_latest: "true" });

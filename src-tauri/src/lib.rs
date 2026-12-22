@@ -6,6 +6,7 @@ mod events;
 mod logger;
 mod smart;
 mod startup;
+mod updater;
 mod util;
 mod vsd;
 mod wallchanger;
@@ -576,7 +577,7 @@ async fn log_message(level: String, message: String) {
 }
 
 /// Stops everything MULA started that would otherwise outlive it.
-fn shutdown() {
+pub(crate) fn shutdown() {
     elevated_helper::stop_helper();
     vsd::stop_process();
 }
@@ -600,6 +601,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             open_config_dir,
@@ -630,6 +632,8 @@ pub fn run() {
             wallchanger::wc_get_monitor_preview,
             get_autostart,
             set_autostart,
+            updater::update_status,
+            updater::update_next_step,
         ])
         .on_window_event(|window, event| {
             // Closing the main window only hides it: MULA keeps running in the tray (the
@@ -691,9 +695,12 @@ pub fn run() {
                 None::<&str>,
             )?;
 
+            let update = MenuItem::with_id(app, updater::TRAY_ITEM_ID, "Check for updates", true, None::<&str>)?;
+            updater::init(app.handle(), update.clone());
+
             let quit = MenuItem::with_id(app, "quit", "Exit", true, None::<&str>)?;
 
-            let menu = Menu::with_items(app, &[&show, &wallchanger_submenu, &autostart, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &wallchanger_submenu, &autostart, &update, &quit])?;
 
             let autostart_menu_item = autostart.clone();
             app.manage(AutostartMenuState(autostart.clone()));
@@ -730,6 +737,7 @@ pub fn run() {
                             }
                         }
                     }
+                    updater::TRAY_ITEM_ID => updater::on_tray_click(app),
                     "quit" => {
                         shutdown();
                         app.exit(0);

@@ -1,7 +1,7 @@
-// Tab switching and the System tab (app info, start with Windows, config folder).
+// Tab switching and the System tab (app info, updates, start with Windows, config folder).
 
 import { invoke, listen, revealItemInDir } from "./tauri.js";
-import { bindSettingCheckbox } from "./dom.js";
+import { bindSettingCheckbox, errorText } from "./dom.js";
 
 // Tab switching
 export function initTabs() {
@@ -43,8 +43,62 @@ async function openConfigDir(e) {
   }
 }
 
+// Updates: the backend checks on its own and sends "update-status"; the button does the next step.
+
+/** The Updates row's text for an updater status (see updater::Status in Rust). */
+export function updateStatusText(status) {
+  switch (status.state) {
+    case "checking":
+      return "Checking for updates…";
+    case "up_to_date":
+      return "MULA is up to date";
+    case "available":
+      return `Version ${status.version} is available`;
+    case "installing":
+      return `Installing ${status.version}…`;
+    case "failed":
+      return "Update failed";
+    default:
+      return "Not checked yet";
+  }
+}
+
+export function showUpdateStatus(status) {
+  const text = document.getElementById("app-update-text");
+  const btn = document.getElementById("app-update-btn");
+  if (!text || !btn) return;
+  text.textContent = updateStatusText(status);
+  // The error or the release notes, on hover.
+  text.title = status.state === "failed" ? status.message : status.notes || "";
+  btn.textContent = status.state === "available" ? "Install and restart" : "Check now";
+  btn.disabled = status.state === "checking" || status.state === "installing";
+}
+
+/** Installs the update that was found, or checks for one (on Windows MULA exits to install). */
+export async function onUpdateClick() {
+  try {
+    await invoke("update_next_step");
+  } catch (err) {
+    showUpdateStatus({ state: "failed", message: errorText(err) });
+  }
+}
+
+/** Shows the current status, then follows the events; a reply older than an event is dropped. */
+export function initUpdateStatus() {
+  let eventSeen = false;
+  listen("update-status", (event) => {
+    eventSeen = true;
+    showUpdateStatus(event.payload);
+  });
+  return invoke("update_status")
+    .then((status) => eventSeen || showUpdateStatus(status))
+    .catch((e) => console.error("Failed to load update status:", e));
+}
+
 export function initSystem() {
   loadAppInfo();
+  document.getElementById("app-update-btn")?.addEventListener("click", onUpdateClick);
+  initUpdateStatus();
   document.getElementById("app-config-path").addEventListener("click", openConfigDir);
 
   const autostart = document.getElementById("app-autostart");
